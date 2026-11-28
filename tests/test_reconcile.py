@@ -217,3 +217,92 @@ def test_amex_shared_reference_gets_unique_ids() -> None:
     txs = AmexParser().parse(export)
     ids = [generate_external_id(t) for t in txs]
     assert ids == ["100:CARD ANNUAL FEE", "100:GST", "AT1"]
+
+
+TRUST_TEXT = """Trust Bank Singapore Limited
+GST Reg No: 000000000X
+Page 1 of 2
+JANE DOE
+Credit card statement
+Statement cycle 21 Dec 2026 - 27 Jan 2027
+Statement balance S$1,140.50
+TRANSACTION DETAILS
+Transaction
+date
+Posting date Description Amount in FCY Amount in SGD
+21 Dec 21 Dec Previous balance 100.00
+30 Dec 02 Jan Kopi Corner 4.50
+31 Dec 31 Dec Kopi Corner SG 00000 SG +1.00
+02 Jan 04 Jan
+HOTEL SOMEWHERE
+Paris FR
+1 EUR = 1.4000 SGD
+700.00 EUR 980.00
+Trust Bank Singapore Limited
+GST Reg No: 000000000X
+Page 2 of 2
+Transaction
+date
+Posting date Description Amount in FCY Amount in SGD
+03 Jan 05 Jan Rafﬂes Shop 1 USD = 1.3000 SGD 10.00 USD 13.00
+05 Jan 06 Jan Grocer 44.00
+27 Jan 27 Jan Total outstanding balance 1,140.50
+"""
+
+
+class TestTrustStatement:
+    def parse(self, text: str = TRUST_TEXT) -> list[Transaction]:
+        import unicodedata
+
+        from lunchsync_sg.parsers import TrustCreditParser
+
+        assert TrustCreditParser.can_parse(text)
+        return TrustCreditParser().parse(unicodedata.normalize("NFKC", text))
+
+    def test_lines_use_posting_date_and_keep_txn_date(self) -> None:
+        txs = self.parse()
+        assert [(t.date.isoformat(), t.raw_data["txn_date"], t.amount, t.description) for t in txs] == [
+            ("2027-01-02", "2026-12-30", Decimal("-4.50"), "Kopi Corner"),
+            ("2026-12-31", "2026-12-31", Decimal("1.00"), "Kopi Corner SG 00000 SG"),
+            ("2027-01-04", "2027-01-02", Decimal("-980.00"), "HOTEL SOMEWHERE Paris FR"),
+            ("2027-01-05", "2027-01-03", Decimal("-13.00"), "Raffles Shop"),
+            ("2027-01-06", "2027-01-05", Decimal("-44.00"), "Grocer"),
+        ]
+        assert txs[2].raw_data["fcy"] == (Decimal("700.00"), "EUR")
+        assert {t.account for t in txs} == {"Trust Freedom"}
+
+    def test_lines_must_add_up_to_the_balance(self) -> None:
+        import pytest
+
+        with pytest.raises(ValueError, match="do not add up"):
+            self.parse(TRUST_TEXT.replace("Grocer 44.00", "Grocer 4.00"))
+
+    def test_alert_on_txn_date_matches_even_after_a_week(self) -> None:
+        tx = Transaction(
+            date=date(2026, 11, 14), description="DABBA STREET", amount=Decimal("-6.80"),
+            account=ACCOUNT, raw_data={"txn_date": "2026-11-06"},
+        )
+        alert = row("2026-11-06", "6.8000", "DABBA STREET - TIONG", ext="trust:1")
+        other_day = row("2026-11-07", "6.8000", "DABBA STREET - TIONG", ext="trust:2")
+        p = plan([tx], [other_day, alert])
+        assert [u.row["id"] for u in p.updates] == [alert["id"]]
+
+    def test_foreign_alert_matches_on_foreign_amount(self) -> None:
+        tx = Transaction(
+            date=date(2026, 11, 11), description="Hilton", amount=Decimal("-20.51"),
+            account=ACCOUNT, raw_data={"txn_date": "2026-11-09", "fcy": (Decimal("289190.00"), "IDR")},
+        )
+        wrong = row("2026-11-09", "285560.0000", "DOUBLE TREE BY HILTON", ext="trust:1", currency="idr")
+        right = row("2026-11-09", "289190.0000", "DOUBLE TREE BY HILTON", ext="trust:2", currency="idr")
+        p = plan([tx], [wrong, right])
+        assert p.updates[0].row["id"] == right["id"]
+        assert p.updates[0].fields == {
+            "date": "2026-11-11", "notes": "txn date 2026-11-09 · IDR 289190.00",
+            "amount": -20.51, "currency": "sgd",
+        }
+
+    def test_cancelled_pairs_are_not_reported_as_unposted(self) -> None:
+        charge = row("2026-11-07", "17.5000", "Grab* A-1", ext="trust:1")
+        cancel = row("2026-11-07", "-17.5000", "Cancelled: Grab* A-1", ext="trust:2")
+        p = plan([line("2026-11-09", "-4.00")], [charge, cancel])
+        assert p.unposted_alerts == []

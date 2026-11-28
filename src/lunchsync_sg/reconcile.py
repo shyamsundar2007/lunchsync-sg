@@ -15,6 +15,10 @@ descriptions between exports:
    a different description): skip.
 4. Otherwise the line is missing: insert it.
 
+Statements that also give each line's transaction date and foreign amount
+(Trust PDFs: raw_data "txn_date" and "fcy") match step 2 exactly instead:
+an alert row on that transaction date, with that SGD or foreign amount.
+
 Alert rows inside the statement's dates that no line matched are reported;
 they have usually not posted yet.
 """
@@ -103,14 +107,24 @@ def plan_account(
             plan.already_in += 1
             continue
 
+        txn_date = line.raw_data.get("txn_date")
+        fcy: tuple[Decimal, str] | None = line.raw_data.get("fcy")
         candidates = []
         for row in rows:
             if not free(row) or not is_alert_row(row):
                 continue
             lag = line.date - date.fromisoformat(row["date"])
-            if not timedelta(0) <= lag <= MAX_POSTING_LAG:
+            if txn_date is not None:
+                if row["date"] != txn_date:
+                    continue
+            elif not timedelta(0) <= lag <= MAX_POSTING_LAG:
                 continue
             foreign = row["currency"].lower() != line.original_currency.lower()
+            if foreign and fcy and row["currency"].lower() == fcy[1].lower():
+                if lm_amount(row) != (fcy[0] if line.amount > 0 else -fcy[0]):
+                    continue
+                candidates.append((lag, 0, row))
+                continue
             if foreign:
                 # Only the direction can be compared; the SGD amount is new.
                 if (lm_amount(row) < 0) != (line.amount < 0):
@@ -126,13 +140,18 @@ def plan_account(
             row = candidates[0][2]
             used.add(row["id"])
             fields: dict[str, Any] = {}
+            notes: list[str] = []
             if row["date"] != line.date.isoformat():
                 fields["date"] = line.date.isoformat()
-                note = f"txn date {row['date']}"
-                fields["notes"] = f"{row['notes']} · {note}" if row.get("notes") else note
+                notes.append(f"txn date {row['date']}")
             if row["currency"].lower() != line.original_currency.lower():
                 fields["amount"] = float(line.amount)
                 fields["currency"] = line.original_currency.lower()
+                if fcy:
+                    notes.append(f"{fcy[1]} {fcy[0]}")
+            if notes:
+                note = " · ".join(notes)
+                fields["notes"] = f"{row['notes']} · {note}" if row.get("notes") else note
             if fields:
                 plan.updates.append(Update(row=row, line=line, fields=fields))
             else:
@@ -156,12 +175,40 @@ def plan_account(
 
     if lines:
         first, last = min(t.date for t in lines), max(t.date for t in lines)
-        plan.unposted_alerts = [
+        pending = [
             r for r in rows
             if free(r) and is_alert_row(r)
             and first - MAX_POSTING_LAG <= date.fromisoformat(r["date"]) <= last
         ]
+        voided = _voided_pairs(pending)
+        plan.unposted_alerts = [r for r in pending if r["id"] not in voided]
     return plan
+
+
+def _voided_pairs(rows: list[dict[str, Any]]) -> set[int]:
+    """Ids of charges and their "Cancelled: " rows (same day, opposite amount).
+
+    A cancelled authorisation never posts, so the pair is not "not on the
+    statement yet"; it nets to zero and is left alone.
+    """
+    voided: set[int] = set()
+    for c in rows:
+        if not c["payee"].startswith("Cancelled: "):
+            continue
+        payee = c["payee"].removeprefix("Cancelled: ")
+        charge = next(
+            (
+                r for r in rows
+                if r["id"] not in voided and r is not c
+                and r["date"] == c["date"]
+                and lm_amount(r) == -lm_amount(c)
+                and r["payee"].startswith(payee)
+            ),
+            None,
+        )
+        if charge:
+            voided |= {c["id"], charge["id"]}
+    return voided
 
 
 def print_plan(plan: AccountPlan) -> None:
@@ -200,7 +247,7 @@ def run_reconcile(
     files: list[Path] = []
     for path in paths:
         files.extend(
-            sorted(p for p in path.iterdir() if p.suffix.lower() in (".csv", ".xls", ".xlsx"))
+            sorted(p for p in path.iterdir() if p.suffix.lower() in (".csv", ".xls", ".xlsx", ".pdf"))
             if path.is_dir() else [path]
         )
     by_account: dict[str, list[Transaction]] = defaultdict(list)

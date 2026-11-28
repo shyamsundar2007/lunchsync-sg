@@ -158,8 +158,23 @@ def read_file(filepath: Path) -> str:
 
     if is_xls:
         return _read_excel(filepath)
-    else:
-        return _read_text(filepath)
+    if filepath.suffix.lower() == ".pdf":
+        return _read_pdf(filepath)
+    return _read_text(filepath)
+
+
+def _read_pdf(filepath: Path) -> str:
+    """Extract a PDF statement's text, page by page (ligatures folded: "ﬂ" -> "fl")."""
+    import unicodedata
+
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(str(filepath))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception as e:
+        raise ValueError(f"Could not read PDF {filepath}: {e}") from e
+    return unicodedata.normalize("NFKC", text)
 
 
 def _read_text(filepath: Path) -> str:
