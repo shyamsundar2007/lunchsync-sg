@@ -306,3 +306,15 @@ class TestTrustStatement:
         cancel = row("2026-11-07", "-17.5000", "Cancelled: Grab* A-1", ext="trust:2")
         p = plan([line("2026-11-09", "-4.00")], [charge, cancel])
         assert p.unposted_alerts == []
+
+    def test_rerun_keeps_an_already_moved_row_over_its_cancelled_twin(self) -> None:
+        tx = Transaction(
+            date=date(2026, 11, 11), description="GoJek", amount=Decimal("-0.70"),
+            account=ACCOUNT, raw_data={"txn_date": "2026-11-09", "fcy": (Decimal("9900.00"), "IDR")},
+        )
+        moved = row("2026-11-11", "0.7000", "GOJEK", ext="trust:1",
+                    notes="txn date 2026-11-09 · IDR 9900.00")
+        twin = row("2026-11-09", "9900.0000", "GOJEK", ext="trust:2", currency="idr")
+        cancel = row("2026-11-09", "-9900.0000", "Cancelled: GOJEK", ext="trust:3", currency="idr")
+        p = plan([tx], [twin, cancel, moved])
+        assert (p.confirmed, p.updates, p.inserts, p.unposted_alerts) == (1, [], [], [])

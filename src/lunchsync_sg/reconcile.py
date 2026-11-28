@@ -109,6 +109,24 @@ def plan_account(
 
         txn_date = line.raw_data.get("txn_date")
         fcy: tuple[Decimal, str] | None = line.raw_data.get("fcy")
+        if txn_date is not None and (
+            done := next(
+                (
+                    r for r in rows
+                    if free(r) and is_alert_row(r)
+                    and r["date"] == line.date.isoformat()
+                    and r["currency"].lower() == line.original_currency.lower()
+                    and lm_amount(r) == line.amount
+                    and f"txn date {txn_date}" in (r.get("notes") or "")
+                ),
+                None,
+            )
+        ):
+            # Moved by an earlier run; an identical twin (e.g. a cancelled
+            # duplicate) may still sit on the transaction date.
+            used.add(done["id"])
+            plan.confirmed += 1
+            continue
         candidates = []
         for row in rows:
             if not free(row) or not is_alert_row(row):
