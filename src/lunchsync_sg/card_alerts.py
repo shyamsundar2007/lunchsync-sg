@@ -146,12 +146,14 @@ _OCBC_ACCOUNT: list[tuple[AlertKind, re.Pattern[str]]] = [
         rf"Date of Transfer : {_O_DATE} Time of Transfer : {_O_TIME} SGT Amount : {_O_AMOUNT} "
         rf"{_O_FROM} To account : (?P<merchant>.+?) Reference number"
     )),
-    # One deposit template leaves out the date; the email's arrival date is used.
+    # One deposit template leaves out the date; the email's arrival date is used. Labels may
+    # have a space before the colon, and the reference may be empty (month-end interest).
     ("credit", re.compile(
-        rf"A deposit was made in your account\. Here are the details: (?:Date of deposit: {_O_DATE} )?"
-        rf"Time of deposit: {_O_TIME} Amount: {_O_AMOUNT} "
-        r"Account that money was deposited in: \(-\d*(?P<last4>\d{4})\) "
-        r"Reference: (?P<merchant>.+?)(?: Mode of transfer:| For assistance| If you have|$)"
+        rf"A deposit was made in your account\. Here are the details: "
+        rf"(?:Date of deposit ?: {_O_DATE} )?"
+        rf"Time of deposit ?: {_O_TIME} Amount ?: {_O_AMOUNT} "
+        r"Account that money was deposited in ?: \(-\d*(?P<last4>\d{4})\) "
+        r"Reference ?:(?P<merchant>.*?)(?: ?Mode of transfer ?:| ?For assistance| ?If you have|$)"
     )),
     ("spend", re.compile(
         rf"A sum of {_O_AMOUNT} was withdrawn from your account \(-\d*(?P<last4>\d{{4}})\) "
@@ -330,12 +332,15 @@ def _ocbc_account(text: str, message_id: str, received: datetime | None) -> Card
             raise CardAlertError("OCBC deposit alert without a date")
         hour, minute = _clock(groups["time"], groups["ampm"])
         when = datetime(day.year, day.month, day.day, hour, minute)
+        if not groups.get("date") and received is not None and when > received:
+            # Arrived the day after (an 11:59 PM credit alerted next morning).
+            when -= timedelta(days=1)
     if groups.get("srs") is not None:
         payee = "SRS contribution"
     elif groups.get("withdrawal") is not None:
         payee = "Withdrawal"
     else:
-        payee = groups["merchant"].strip()
+        payee = groups["merchant"].strip() or "Deposit"
         note = (groups.get("note") or "").strip()
         if note and note.upper() != "OTHR":
             payee = f"{payee} ({note})"

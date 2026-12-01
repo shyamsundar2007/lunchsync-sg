@@ -399,13 +399,30 @@ class TestOcbcAccount:
             "EXAMPLE PTE. L"
         )
         html = ocbc_account(sentence)
-        # 16:30 UTC on 3 Jul is 00:30 on 4 Jul in Singapore.
+        # 10:30 UTC on 4 Jul is 18:30 on 4 Jul in Singapore.
         alert = parse_card_alert(
-            OCBC_ACCOUNT, "OCBC Alert: Deposit in your account", html, "<a>", "2026-07-03T16:30:00Z"
+            OCBC_ACCOUNT, "OCBC Alert: Deposit in your account", html, "<a>", "2026-07-04T10:30:00Z"
         )
         assert alert is not None
         assert alert.when == datetime(2026, 7, 4, 17, 42)
         assert alert.kind == "credit"
+
+    def test_deposit_alerted_after_midnight_is_dated_the_day_before(self) -> None:
+        sentence = (
+            "A deposit was made in your account. Here are the details: Time of deposit : 11:59 PM "
+            "Amount : SGD 0.65 Account that money was deposited in : (-123456) Reference : For "
+            "assistance at any time, please call us"
+        )
+        html = ocbc_account(sentence)
+        # 04:45 UTC on 1 Dec is 12:45 on 1 Dec in Singapore: the credit was on 30 Nov.
+        alert = parse_card_alert(
+            OCBC_ACCOUNT, "OCBC Alert: Deposit in your account", html, "<a>", "2026-12-01T04:45:42Z"
+        )
+        assert alert is not None
+        assert alert.when == datetime(2026, 11, 30, 23, 59)
+        assert alert.kind == "credit"
+        tx = to_transaction(alert, "OCBC 360")
+        assert (tx.amount, tx.description) == (Decimal("0.65"), "Deposit")
 
     def test_marketing_is_ignored(self) -> None:
         assert parse_card_alert(
