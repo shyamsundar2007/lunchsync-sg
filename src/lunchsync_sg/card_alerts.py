@@ -7,6 +7,10 @@ on the transaction date; the statement later carries the posting date.
 Alerts identify the card or account by its last four digits, which map to an
 account through config.json `accounts`. UOB also emails when a charge is
 reversed (a released hold); a reversal voids the charge it names.
+
+Card bill payments come from AXS m-Station eReceipts: one receipt can pay
+several cards, and each card paid becomes a credit on that card. AXS shows
+only the last three digits, so those match on issuing bank plus digits.
 """
 
 import hashlib
@@ -40,11 +44,16 @@ class CardAlert:
     merchant: str  # raw, whitespace-collapsed
     message_id: str
     kind: AlertKind = "spend"
+    # AXS receipts: the bank that issued the card paid (config.json `bank`),
+    # and the line's position, since one receipt pays several cards.
+    issuer: str | None = None
+    part: int | None = None
 
     @property
     def external_id(self) -> str:
         """Stable Lunch Money external_id (Message-IDs exceed its 75-char limit)."""
-        digest = hashlib.sha256(self.message_id.encode()).hexdigest()[:40]
+        key = self.message_id if self.part is None else f"{self.message_id}#{self.part}"
+        digest = hashlib.sha256(key.encode()).hexdigest()[:40]
         return f"{self.bank.lower()}:{digest}"
 
     @property
@@ -356,6 +365,46 @@ def _ocbc_account(text: str, message_id: str, received: datetime | None) -> Card
     )
 
 
+_AXS_WHEN = re.compile(r"Date/Time: (?P<when>\d{2}/\d{2}/\d{4} \d{2}:\d{2}):\d{2}")
+_AXS_CARD = re.compile(
+    rf"(?P<issuer>[A-Za-z]+) (?:CC|Card) \$(?P<amount>{_AMOUNT}) "
+    r"Credit Card No\. : \*+(?P<digits>\d{3,4})\b"
+)
+# AXS biller name -> config.json account `bank`.
+_AXS_ISSUERS = {"UOB": "UOB", "Citibank": "Citi", "HSBC": "HSBC", "AMEX": "AMEX", "DBS": "DBS",
+                "OCBC": "OCBC"}
+AXS_PAYEE = "Payment at AXS"
+
+
+def _axs(text: str, message_id: str, received: datetime | None) -> list[CardAlert] | None:
+    """Each credit card paid in an AXS receipt; [] for receipts that pay no card."""
+    paid = text.count("Credit Card No.")
+    if not paid:
+        return []  # school fees, government bills, ...
+    when = _AXS_WHEN.search(text)
+    lines = list(_AXS_CARD.finditer(text))
+    if when is None or len(lines) != paid:
+        return None
+    alerts = []
+    for part, m in enumerate(lines):
+        issuer = _AXS_ISSUERS.get(m["issuer"])
+        if issuer is None:
+            raise CardAlertError(f"AXS receipt pays an unknown card issuer {m['issuer']!r}")
+        alerts.append(CardAlert(
+            bank="AXS",
+            last4=m["digits"],
+            when=datetime.strptime(when["when"], "%d/%m/%Y %H:%M"),
+            currency="SGD",
+            amount=Decimal(m["amount"].replace(",", "")),
+            merchant=AXS_PAYEE,
+            message_id=message_id,
+            kind="credit",
+            issuer=issuer,
+            part=part,
+        ))
+    return alerts
+
+
 @dataclass(frozen=True)
 class AlertSource:
     """Where a bank's alerts come from and how to read them."""
@@ -364,8 +413,11 @@ class AlertSource:
     sender: str
     # Subjects of alerts that must parse; anything else from the sender is ignored.
     subject: re.Pattern[str]
-    # (text, message_id, arrival time in Singapore) -> alert
-    parse: Callable[[str, str, datetime | None], CardAlert | None]
+    # (text, message_id, arrival time in Singapore) -> alert, or alerts for
+    # emails that report several transactions
+    parse: Callable[[str, str, datetime | None], CardAlert | list[CardAlert] | None]
+    # Also filter the mail search on this subject (for broad `sender`s).
+    query_subject: str | None = None
 
 
 SOURCES = [
@@ -411,6 +463,14 @@ SOURCES = [
         ),
         _ocbc_account,
     ),
+    # AXS mails from an Apple private relay address that contains "axs".
+    AlertSource(
+        "AXS",
+        "axs",
+        re.compile(r"^AXS m-Station - eReceipt$"),
+        _axs,
+        query_subject="AXS m-Station - eReceipt",
+    ),
 ]
 
 
@@ -421,17 +481,31 @@ def parse_card_alert(
     message_id: str,
     received_at: str | None = None,
 ) -> CardAlert | None:
+    """The single alert in an email from a bank's alert sender (see parse_card_alerts)."""
+    alerts = parse_card_alerts(source, subject, body_html, message_id, received_at)
+    if len(alerts) > 1:
+        raise ValueError(f"{source.bank} email holds {len(alerts)} alerts")
+    return alerts[0] if alerts else None
+
+
+def parse_card_alerts(
+    source: AlertSource,
+    subject: str,
+    body_html: str,
+    message_id: str,
+    received_at: str | None = None,
+) -> list[CardAlert]:
     """Parse one email from a bank's alert sender.
 
     `received_at` is the email's UTC arrival time (ISO 8601), for templates
-    that leave out the date. Returns None for emails that are not
+    that leave out the date. Returns [] for emails that are not
     transaction alerts (statements, marketing). Raises CardAlertError when a
     transaction alert does not match the known template, so a template
     change (or a refund template not seen yet) fails loudly instead of
     silently dropping spend.
     """
     if not source.subject.search(subject.strip()):
-        return None
+        return []
     received = None
     if received_at:
         utc = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
@@ -439,7 +513,7 @@ def parse_card_alert(
     alert = source.parse(html_to_text(body_html), message_id, received)
     if alert is None:
         raise CardAlertError(f"unrecognised {source.bank} card alert: {subject!r}")
-    return alert
+    return alert if isinstance(alert, list) else [alert]
 
 
 def clean_merchant(merchant: str) -> str:

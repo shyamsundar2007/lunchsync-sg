@@ -1,5 +1,7 @@
 """Sync HSBC, DBS, Citi, UOB and OCBC card alert emails from Fastmail into Lunch Money.
 
+Card bill payments come from AXS eReceipts, as credits on each card paid.
+
 Only cards listed under `card_alerts` in config.json are synced, each from
 its own start date, so alerts never overlap transactions already uploaded
 from statement exports:
@@ -17,7 +19,7 @@ from lunchsync_sg.card_alerts import (
     CardAlert,
     CardAlertError,
     pair_reversals,
-    parse_card_alert,
+    parse_card_alerts,
     to_transaction,
 )
 from lunchsync_sg.config import get_lunchmoney_account_mapping, get_lunchmoney_api_key
@@ -50,6 +52,24 @@ def accounts_by_last4(config: dict[str, Any] | None) -> dict[str, str]:
         for a in (config or {}).get("accounts", [])
     )
     return {number[-4:]: name for number, name in digits if len(number) >= 4 and name}
+
+
+def account_for_payment(config: dict[str, Any] | None, issuer: str, digits: str) -> str | None:
+    """The account an AXS payment line pays: same bank, card number ending in `digits`.
+
+    AXS prints three digits; an account whose card number has no digits
+    (Amex, "AMEX") matches when it is the bank's only account.
+    """
+    accounts = [a for a in (config or {}).get("accounts", []) if a.get("bank") == issuer]
+    numbered = [
+        a for a in accounts
+        if "".join(c for c in a.get("card_number", "") if c.isdigit()).endswith(digits)
+    ]
+    if not numbered and len(accounts) == 1 and not any(
+        c.isdigit() for c in accounts[0].get("card_number", "")
+    ):
+        numbered = accounts
+    return numbered[0].get("name") if len(numbered) == 1 else None
 
 
 def run_card_alert_sync(
@@ -95,24 +115,33 @@ def run_card_alert_sync(
     skipped = unmatched = 0
     for source in SOURCES:
         alerts: list[CardAlert] = []
-        for email in fastmail.fetch_from(source.sender, fetch_from):
+        emails = (
+            fastmail.fetch_from(source.sender, fetch_from, subject=source.query_subject)
+            if source.query_subject
+            else fastmail.fetch_from(source.sender, fetch_from)
+        )
+        for email in emails:
             try:
-                alert = parse_card_alert(
+                parsed = parse_card_alerts(
                     source, email.subject, email.html, email.message_id, email.received_at
                 )
             except CardAlertError as e:
                 failures.append(f"{email.received_at}: {e}")
                 continue
-            if alert:
+            for alert in parsed:
                 alerts.append(alert)
                 email_of[alert.external_id] = email
         batch = pair_reversals(alerts)
         unmatched += len(batch.unmatched_reversals)
         settled |= {r.external_id for r in batch.unmatched_reversals}
         for alert, reversal in [(c, None) for c in batch.charges] + list(batch.voided):
-            account = by_last4.get(alert.last4)
+            if alert.issuer is not None:
+                account = account_for_payment(config, alert.issuer, alert.last4)
+            else:
+                account = by_last4.get(alert.last4)
             if account is None:
-                failures.append(f"{source.bank} card ending {alert.last4} is not in accounts")
+                bank = alert.issuer or source.bank
+                failures.append(f"{bank} card ending {alert.last4} is not in accounts")
             elif account not in starts:
                 skipped += 1
             elif alert.when.date() >= max(since, starts[account]):

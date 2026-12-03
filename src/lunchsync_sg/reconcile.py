@@ -37,7 +37,7 @@ from lunchsync_sg.lunchmoney import LunchMoneyClient, generate_external_id
 from lunchsync_sg.models import Transaction
 from lunchsync_sg.normalizer import BankNormalizer
 
-ALERT_PREFIXES = ("trust", "hsbc", "dbs", "citi", "uob", "ocbc")
+ALERT_PREFIXES = ("trust", "hsbc", "dbs", "citi", "uob", "ocbc", "axs")
 MAX_POSTING_LAG = timedelta(days=7)
 SAME_ROW_WINDOW = timedelta(days=3)
 

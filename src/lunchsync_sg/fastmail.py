@@ -66,9 +66,16 @@ class FastmailClient:
                 raise RuntimeError(f"JMAP error: {args.get('type')}")
         return responses
 
-    def fetch_from(self, sender: str, since: datetime) -> list[EmailMessage]:
-        """Every email from `sender` received at or after `since` (UTC), oldest first."""
+    def fetch_from(
+        self, sender: str, since: datetime, subject: str | None = None
+    ) -> list[EmailMessage]:
+        """Every email from `sender` received at or after `since` (UTC), oldest first.
+
+        `subject` narrows the search further (JMAP text match on the subject).
+        """
         email_filter = {"from": sender, "after": since.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if subject:
+            email_filter["subject"] = subject
         messages: list[EmailMessage] = []
         position = 0
         while True:

@@ -1,25 +1,30 @@
 """Tests for HSBC, DBS, Citi, UOB and OCBC card alert email parsing and sync."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from lunchsync_sg.card_alert_sync import accounts_by_last4, run_card_alert_sync
+from lunchsync_sg.card_alert_sync import (
+    account_for_payment,
+    accounts_by_last4,
+    run_card_alert_sync,
+)
 from lunchsync_sg.card_alerts import (
     SOURCES,
     CardAlertError,
     clean_merchant,
     pair_reversals,
     parse_card_alert,
+    parse_card_alerts,
     to_transaction,
 )
 from lunchsync_sg.fastmail import EmailMessage
 from lunchsync_sg.lunchmoney import UploadResult
 
-HSBC, DBS, CITI, UOB, OCBC, OCBC_ACCOUNT = SOURCES
+HSBC, DBS, CITI, UOB, OCBC, OCBC_ACCOUNT, AXS = SOURCES
 
 # Same shapes as the banks' real alerts (table cells, <br> separated lines,
 # legal footers); merchants, amounts and card numbers are made up.
@@ -506,7 +511,9 @@ class TestRunCardAlertSync:
         upload: Any = None,
         **kwargs: Any,
     ) -> Any:
-        def fetch_from(sender: str, since: datetime) -> list[EmailMessage]:
+        def fetch_from(
+            sender: str, since: datetime, subject: str | None = None
+        ) -> list[EmailMessage]:
             return [
                 EmailMessage(message_id=mid, subject=subject, received_at="", html=html)
                 for subject, html, mid in emails.get(sender, [])
@@ -690,3 +697,116 @@ class TestRunCardAlertSync:
         config = {k: v for k, v in self.CONFIG.items() if k != "card_alerts"}
         code, _ = self.run({}, config=config)
         assert code == 1
+
+
+AXS_SUBJECT = "AXS m-Station - eReceipt"
+
+
+def axs(items: str, total: str = "$1,000.00") -> str:
+    return (
+        "<table><tr><td>THANK YOU FOR USING AXS!</td></tr><tr><td>AXS m-Station eReceipt</td></tr>"
+        "<tr><td>Payment Details</td></tr><tr><td>SGP Date/Time: 01/12/2026 19:16:11</td></tr>"
+        "<tr><td>Transaction Ref. No.: 11111111111 - 22222222</td></tr>"
+        "<tr><td>Payment Mode: OCBC Digital</td></tr><tr><td>Channel: AXS m-Station</td></tr>"
+        f"<tr><td>Payment Amount (SGD): {total}</td></tr>{items}"
+        f"<tr><td>TOTAL</td><td>{total}</td></tr>"
+        "<tr><td>If you are not the intended recipient, please ignore.</td></tr></table>"
+    )
+
+
+def axs_card(biller: str, amount: str, digits: str, name: str = "Example Name") -> str:
+    return (
+        f"<tr><td>{biller}</td><td>{amount}</td></tr>"
+        f"<tr><td>Credit Card No. : *************{digits}</td></tr>"
+        f"<tr><td>Name : {name}</td></tr><tr><td>Contact No. : ****0000</td></tr>"
+    )
+
+
+class TestAxs:
+    def test_one_credit_per_card_paid(self) -> None:
+        html = axs(
+            axs_card("UOB CC", "$718.79", "111")
+            + axs_card("Citibank CC", "$1,159.14", "333")
+            + axs_card("AMEX Card", "$23.07", "001", name="AMEX KrisFlyer ascend")
+            + "<tr><td>AXS $3 Voucher</td><td>-$3.00</td></tr>"
+        )
+        alerts = parse_card_alerts(AXS, AXS_SUBJECT, html, "<x1>")
+        assert [(a.issuer, a.last4, a.amount, a.kind) for a in alerts] == [
+            ("UOB", "111", Decimal("718.79"), "credit"),
+            ("Citi", "333", Decimal("1159.14"), "credit"),
+            ("AMEX", "001", Decimal("23.07"), "credit"),
+        ]
+        assert {a.when for a in alerts} == {datetime(2026, 12, 1, 19, 16)}
+        assert len({a.external_id for a in alerts}) == 3
+        assert all(a.external_id.startswith("axs:") for a in alerts)
+        tx = to_transaction(alerts[0], "UOB Card")
+        assert (tx.amount, tx.description, tx.date) == (
+            Decimal("718.79"), "Payment at AXS", date(2026, 12, 1)
+        )
+
+    def test_receipt_paying_no_card_is_ignored(self) -> None:
+        html = axs("<tr><td>MOE</td><td>$640.00</td></tr><tr><td>Child's BC : T****000H</td></tr>")
+        assert parse_card_alerts(AXS, AXS_SUBJECT, html, "<x2>") == []
+
+    def test_other_axs_mail_is_ignored(self) -> None:
+        assert parse_card_alerts(AXS, "AXS - Your Login Code", "<p>OTP 123456</p>", "<x3>") == []
+
+    def test_card_line_in_a_new_shape_fails(self) -> None:
+        html = axs("<tr><td>UOB CC</td></tr><tr><td>Credit Card No. : ***111 $5.00</td></tr>")
+        with pytest.raises(CardAlertError):
+            parse_card_alerts(AXS, AXS_SUBJECT, html, "<x4>")
+
+    def test_unknown_issuer_fails(self) -> None:
+        with pytest.raises(CardAlertError):
+            parse_card_alerts(AXS, AXS_SUBJECT, axs(axs_card("Maybank CC", "$5.00", "999")), "<x5>")
+
+
+def test_account_for_payment() -> None:
+    config = {"accounts": [
+        {"card_number": "4000000000008111", "name": "UOB A", "bank": "UOB"},
+        {"card_number": "5400000000005111", "name": "UOB B", "bank": "UOB"},
+        {"card_number": "5400000000004222", "name": "UOB C", "bank": "UOB"},
+        {"card_number": "AMEX", "name": "Amex", "bank": "AMEX"},
+        {"card_number": "123-456001", "name": "Savings", "bank": "OCBC"},
+    ]}
+    assert account_for_payment(config, "UOB", "222") == "UOB C"
+    assert account_for_payment(config, "UOB", "111") is None  # ambiguous
+    assert account_for_payment(config, "UOB", "8111") == "UOB A"
+    assert account_for_payment(config, "AMEX", "001") == "Amex"
+    assert account_for_payment(config, "Citi", "001") is None
+
+
+AXS_CONFIG: dict[str, Any] = {
+    "accounts": [
+        {"card_number": "4000000000004444", "name": "UOB Card", "bank": "UOB"},
+        {"card_number": "5400000000003333", "name": "Citi Card", "bank": "Citi"},
+        {"card_number": "AMEX", "name": "Amex", "bank": "AMEX"},
+    ],
+    "lunch_money": {"api_key": "lm", "account_mapping": {"UOB Card": 4, "Citi Card": 3}},
+    "card_alerts": {"UOB Card": "2026-11-01", "Citi Card": "2026-11-01"},
+}
+
+
+def test_axs_payments_are_credits_on_each_card() -> None:
+    sync = TestRunCardAlertSync()
+    html = axs(
+        axs_card("UOB CC", "$718.79", "444")
+        + axs_card("Citibank CC", "$159.14", "333")
+        + axs_card("AMEX Card", "$20.00", "001")
+    )
+    code, lm = sync.run({AXS.sender: [(AXS_SUBJECT, html, "<x1>")]}, config=AXS_CONFIG)
+    assert code == 0
+    uploads = sync.uploads(lm)
+    assert [tx.amount for tx in uploads["UOB Card"]] == [Decimal("718.79")]
+    assert [tx.amount for tx in uploads["Citi Card"]] == [Decimal("159.14")]
+    assert "Amex" not in uploads  # not listed under card_alerts
+    sync.fastmail.fetch_from.assert_any_call(
+        "axs", datetime(2026, 8, 31, tzinfo=UTC), subject=AXS_SUBJECT
+    )
+
+
+def test_axs_payment_to_unknown_card_fails() -> None:
+    sync = TestRunCardAlertSync()
+    html = axs(axs_card("UOB CC", "$5.00", "999"))
+    code, _ = sync.run({AXS.sender: [(AXS_SUBJECT, html, "<x1>")]}, config=AXS_CONFIG)
+    assert code == 1
